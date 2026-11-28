@@ -149,6 +149,13 @@ class DiagramStore:
         with self.connect() as connection:
             return self.select(connection, diagram_id)
 
+    def require_diagram(self, connection, diagram_id):
+        exists = self.query(
+            connection, "SELECT 1 FROM drawio_library_diagrams WHERE id = ?", (diagram_id,)
+        ).fetchone()
+        if not exists:
+            raise ApiError(404, "not_found")
+
     def create(self, name, xml):
         row = (uuid.uuid4().hex, name, timestamp(), 1, xml)
         with self.connect() as connection:
@@ -169,12 +176,18 @@ class DiagramStore:
             )
             if updated.rowcount == 1:
                 return self.select(connection, diagram_id)
-            exists = self.query(
-                connection, "SELECT 1 FROM drawio_library_diagrams WHERE id = ?", (diagram_id,)
-            ).fetchone()
-            if exists:
-                raise ApiError(409, "version_conflict")
-            raise ApiError(404, "not_found")
+            self.require_diagram(connection, diagram_id)
+            raise ApiError(409, "version_conflict")
+
+    def delete(self, diagram_id, version):
+        with self.connect() as connection:
+            deleted = self.query(
+                connection, "DELETE FROM drawio_library_diagrams WHERE id = ? AND version = ?",
+                (diagram_id, version),
+            )
+            if deleted.rowcount != 1:
+                self.require_diagram(connection, diagram_id)
+                raise ApiError(412, "version_conflict")
 
 
 def validate_xml(xml):
@@ -391,6 +404,18 @@ class LibraryHandler(BaseHTTPRequestHandler):
         session_cookie = cookies.get(self.server.library.cookie_name)
         return session_cookie.value if session_cookie else ""
 
+    def delete_version(self):
+        headers = self.headers.get_all("If-Match", [])
+        if not headers:
+            raise ApiError(428, "version_required")
+        if len(headers) == 1:
+            match = re.fullmatch(r'"([1-9][0-9]{0,15})"', headers[0].strip(" \t"))
+            if match:
+                version = int(match.group(1))
+                if version <= MAX_VERSION:
+                    return version
+        raise ApiError(400, "invalid_version")
+
     def serve_integration(self, path, query):
         match = INTEGRATION_ROUTE.fullmatch(path)
         if not match:
@@ -426,7 +451,7 @@ class LibraryHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/integrations/"):
             self.serve_integration(path, query)
             return
-        if method in ("POST", "PUT") and not self.valid_origin():
+        if method in ("POST", "PUT", "DELETE") and not self.valid_origin():
             raise ApiError(403, "invalid_origin")
 
         if library.password_hash is None or not library.store.configured:
@@ -464,7 +489,8 @@ class LibraryHandler(BaseHTTPRequestHandler):
         if match:
             diagram_id = match.group(1)
             if method == "GET":
-                self.respond(200, library.store.get(diagram_id))
+                item = library.store.get(diagram_id)
+                self.respond(200, item, (("ETag", f'"{item["version"]}"'),))
                 return
             if method == "PUT":
                 payload = self.read_json()
@@ -474,6 +500,10 @@ class LibraryHandler(BaseHTTPRequestHandler):
                 xml = payload.get("xml")
                 validate_xml(xml)
                 self.respond(200, library.store.save(diagram_id, xml, version))
+                return
+            if method == "DELETE":
+                library.store.delete(diagram_id, self.delete_version())
+                self.respond(200, {"deleted": True})
                 return
         raise ApiError(404, "not_found")
 
@@ -485,7 +515,7 @@ class LibraryHandler(BaseHTTPRequestHandler):
         except StoreUnavailable:
             self.respond(503, {"error": "database_unavailable"})
 
-    do_GET = do_POST = do_PUT = handle_api
+    do_GET = do_POST = do_PUT = do_DELETE = handle_api
 
 
 def create_server(environment=None, port=8081):
