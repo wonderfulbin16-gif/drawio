@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>draw.io 图纸库</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div id="app-shell" class="shell">
+    <a class="skip-link" href="#content">跳到主要内容</a>
+    <header class="site-header">
+      <span class="brand">draw.io 图纸库</span>
+      <div class="actions">
+        <a class="button button-quiet" href="/index.html?lang=zh">独立编辑器</a>
+        <button type="button" id="logout" class="button button-quiet" hidden>退出登录</button>
+      </div>
+    </header>
+    <main id="content" tabindex="-1">
+      <section id="startup" class="standalone">
+        <p id="startup-message" role="status">正在连接图纸库…</p>
+        <button type="button" id="retry-startup" class="button" hidden>重试</button>
+      </section>
+      <section id="login" class="standalone" aria-labelledby="login-heading" hidden>
+        <h1 id="login-heading">登录图纸库</h1>
+        <form id="login-form">
+          <label for="password">访问密码</label>
+          <input id="password" type="password" autocomplete="current-password" required>
+          <p id="login-error" class="feedback" role="alert" hidden></p>
+          <button type="submit" id="login-submit" class="button button-primary">登录</button>
+        </form>
+      </section>
+      <section id="library" aria-labelledby="library-heading" hidden>
+        <div class="library-toolbar">
+          <h1 id="library-heading" tabindex="-1">我的图纸</h1>
+          <div class="actions">
+            <input type="file" id="import-file" accept=".drawio" hidden>
+            <button type="button" id="import-button" class="button">导入 .drawio</button>
+            <button type="button" id="new-button" class="button button-primary">新建图纸</button>
+          </div>
+        </div>
+        <p id="library-feedback" class="feedback" role="status" hidden></p>
+        <div class="file-panel">
+          <div id="library-placeholder" class="placeholder" role="status">正在读取图纸…</div>
+          <button type="button" id="retry-library" class="button retry-library" hidden>重新加载</button>
+          <table id="library-table" aria-label="已保存的图纸" hidden>
+            <thead><tr>
+              <th scope="col">名称</th>
+              <th scope="col">最后更新</th>
+              <th scope="col"><span class="sr-only">操作</span></th>
+            </tr></thead>
+            <tbody id="diagram-list"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+  <section id="editor" class="editor" aria-label="图纸编辑器" hidden>
+    <header class="editor-header">
+      <button type="button" id="back" class="button button-quiet">返回图纸库</button>
+      <h1 id="editor-title" tabindex="-1">打开图纸</h1>
+      <div class="editor-actions">
+        <span id="editor-status" class="editor-status" role="status">正在打开…</span>
+        <button type="button" id="save-return" class="button button-primary" disabled>保存并返回</button>
+      </div>
+    </header>
+    <div id="editor-feedback" class="editor-feedback" hidden>
+      <p id="editor-error" class="feedback" role="alert"></p>
+      <button type="button" id="retry-editor" class="button" hidden>重试</button>
+      <a id="reauthenticate" class="button" href="/" target="_blank" rel="noopener" hidden>在新标签页重新登录</a>
+      <button type="button" id="download-recovery" class="button" hidden>下载当前图纸</button>
+    </div>
+    <div id="editor-canvas" class="editor-canvas"></div>
+  </section>
+  <dialog id="create-dialog" aria-labelledby="create-heading">
+    <form id="create-form">
+      <h2 id="create-heading">新建图纸</h2>
+      <label for="diagram-name">图纸名称</label>
+      <input id="diagram-name" type="text" autocomplete="off" required autofocus>
+      <p id="create-error" class="feedback" role="alert" hidden></p>
+      <div class="actions dialog-actions">
+        <button type="button" id="create-cancel" class="button">取消</button>
+        <button type="submit" id="create-submit" class="button button-primary">创建并打开</button>
+      </div>
+    </form>
+  </dialog>
+  <noscript>请启用 JavaScript 以打开图纸库。</noscript>
+</body>
+</html>
