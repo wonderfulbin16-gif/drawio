@@ -236,6 +236,15 @@ def unique_object(pairs):
     return values
 
 
+def integration_diagram_ids(values):
+    if not isinstance(values, list) or any(
+        not isinstance(diagram_id, str) or not re.fullmatch(DIAGRAM_ID_PATTERN, diagram_id)
+        for diagram_id in values
+    ):
+        raise ValueError("Invalid integration diagram IDs")
+    return frozenset(values)
+
+
 def integration_clients(raw):
     if not raw:
         return {}
@@ -247,18 +256,16 @@ def integration_clients(raw):
         for client_id, grant in config.items():
             if not re.fullmatch(INTEGRATION_CLIENT_PATTERN, client_id):
                 raise ValueError("Invalid integration client ID")
-            if not isinstance(grant, dict) or set(grant) != {"token_sha256", "diagram_ids"}:
+            if not isinstance(grant, dict) or grant.keys() - {"write_diagram_ids"} != {"token_sha256", "diagram_ids"}:
                 raise ValueError("Invalid integration grant")
             token_hash = grant["token_sha256"]
-            ids = grant["diagram_ids"]
             if not isinstance(token_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", token_hash):
                 raise ValueError("Invalid integration token hash")
-            if not isinstance(ids, list) or any(
-                not isinstance(diagram_id, str) or not re.fullmatch(DIAGRAM_ID_PATTERN, diagram_id)
-                for diagram_id in ids
-            ):
-                raise ValueError("Invalid integration diagram IDs")
-            clients[client_id] = (bytes.fromhex(token_hash), frozenset(ids))
+            read_ids = integration_diagram_ids(grant["diagram_ids"])
+            write_ids = integration_diagram_ids(grant.get("write_diagram_ids", []))
+            if not write_ids <= read_ids:
+                raise ValueError("Integration write access requires read access")
+            clients[client_id] = (bytes.fromhex(token_hash), read_ids, write_ids)
         return clients
     except (ValueError, RecursionError):
         logging.warning("The diagram integration configuration is invalid")
@@ -286,7 +293,7 @@ class Library:
             expected = grant[0] if grant else DUMMY_INTEGRATION_HASH
             actual = hashlib.sha256(token.encode("ascii")).digest()
             if hmac.compare_digest(actual, expected) and grant is not None:
-                return grant[1]
+                return grant[1:]
         raise ApiError(401, "unauthorized", (("WWW-Authenticate", "Bearer"),))
 
     def status(self, token):
@@ -416,24 +423,38 @@ class LibraryHandler(BaseHTTPRequestHandler):
                     return version
         raise ApiError(400, "invalid_version")
 
+    def save_diagram(self, diagram_id):
+        payload = self.read_json()
+        version = payload.get("version")
+        if type(version) is not int or not 0 < version < MAX_VERSION:
+            raise ApiError(400, "invalid_version")
+        xml = payload.get("xml")
+        validate_xml(xml)
+        self.respond(200, self.server.library.store.save(diagram_id, xml, version))
+
     def serve_integration(self, path, query):
         match = INTEGRATION_ROUTE.fullmatch(path)
         if not match:
             raise ApiError(404, "not_found")
-        if self.command != "GET":
+        if self.command not in ("GET", "PUT"):
             raise ApiError(405, "method_not_allowed", (("Allow", "GET"),))
 
         library = self.server.library
         auth_headers = self.headers.get_all("Authorization", [])
-        allowed_ids = library.integration_grants(auth_headers[0] if len(auth_headers) == 1 else "")
+        read_ids, write_ids = library.integration_grants(auth_headers[0] if len(auth_headers) == 1 else "")
         if query:
             raise ApiError(400, "invalid_query")
         diagram_id = match.group(1)
-        if diagram_id not in allowed_ids:
+        if diagram_id not in read_ids:
             raise ApiError(404, "not_found")
+        if self.command == "PUT" and diagram_id not in write_ids:
+            raise ApiError(405, "method_not_allowed", (("Allow", "GET"),))
         if not library.store.check_ready():
             raise StoreUnavailable
-        self.respond(200, library.store.get(diagram_id))
+        if self.command == "PUT":
+            self.save_diagram(diagram_id)
+        else:
+            self.respond(200, library.store.get(diagram_id))
 
     def route(self):
         library = self.server.library
@@ -493,13 +514,7 @@ class LibraryHandler(BaseHTTPRequestHandler):
                 self.respond(200, item, (("ETag", f'"{item["version"]}"'),))
                 return
             if method == "PUT":
-                payload = self.read_json()
-                version = payload.get("version")
-                if type(version) is not int or not 0 < version < MAX_VERSION:
-                    raise ApiError(400, "invalid_version")
-                xml = payload.get("xml")
-                validate_xml(xml)
-                self.respond(200, library.store.save(diagram_id, xml, version))
+                self.save_diagram(diagram_id)
                 return
             if method == "DELETE":
                 library.store.delete(diagram_id, self.delete_version())
