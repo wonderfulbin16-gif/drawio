@@ -63,6 +63,7 @@
   };
 
   const editorSrc = editorPath + "?embed=1&proto=json&spin=1&noExitBtn=1&saveAndExit=0&lang=zh";
+  const previewSrc = editorSrc + "&chrome=0&lightbox=1&noSaveBtn=1&noExport=1&noPrint=1&target=blank";
   const blankXml = '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel>';
   const maxNameLength = 160;
   const maxXmlBytes = 8 * 1024 * 1024;
@@ -163,29 +164,49 @@
     }
   }
 
-  function diagramId() {
-    return new URL(location.href).searchParams.get("diagram") || "";
+  function currentDiagram() {
+    const query = new URLSearchParams(location.search);
+    return {id: query.get("diagram"), preview: query.get("view") === "1"};
   }
 
-  function diagramUrl(id) {
-    return "/?diagram=" + encodeURIComponent(id);
+  function sameDiagram(route, state) {
+    return route.id === state?.id && route.preview === state?.preview;
+  }
+
+  function diagramUrl(id, preview = false) {
+    return "/?diagram=" + encodeURIComponent(id) + (preview ? "&view=1" : "");
   }
 
   function route() {
     if (!authenticated) return;
 
-    const id = diagramId();
+    const {id, preview} = currentDiagram();
     if (id) {
-      if (editor?.id !== id) void openEditor(id);
+      if (!sameDiagram({id, preview}, editor)) void openEditor(id, {preview});
     } else {
       clearEditor();
       void loadLibrary();
     }
   }
 
-  function navigateToDiagram(id, diagram) {
-    history.pushState({fromLibrary: true}, "", diagramUrl(id));
-    void openEditor(id, diagram);
+  function navigateToDiagram(id, {file, preview = false} = {}) {
+    history.pushState({fromLibrary: true}, "", diagramUrl(id, preview));
+    void openEditor(id, {file, preview});
+  }
+
+  function diagramLink(file, preview) {
+    const link = document.createElement("a");
+    const label = preview ? "浏览" : "打开";
+    link.className = preview ? "button" : "button button-quiet";
+    link.href = diagramUrl(file.id, preview);
+    link.textContent = label;
+    link.setAttribute("aria-label", label + " " + file.name);
+    link.addEventListener("click", event => {
+      if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (!libraryBusy) navigateToDiagram(file.id, {preview});
+    });
+    return link;
   }
 
   function setLibraryBusy(busy) {
@@ -201,7 +222,7 @@
       const name = row.insertCell();
       const updated = row.insertCell();
       const controls = row.insertCell();
-      const open = document.createElement("a");
+      const actions = document.createElement("div");
       const date = new Date(file.updatedAt);
 
       name.textContent = file.name;
@@ -214,16 +235,9 @@
         updated.append(time);
       }
 
-      open.className = "button button-quiet";
-      open.href = diagramUrl(file.id);
-      open.textContent = "打开";
-      open.setAttribute("aria-label", "打开 " + file.name);
-      open.addEventListener("click", event => {
-        if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-        event.preventDefault();
-        if (!libraryBusy) navigateToDiagram(file.id);
-      });
-      controls.append(open);
+      actions.className = "file-actions";
+      actions.append(diagramLink(file, true), diagramLink(file, false));
+      controls.append(actions);
       return row;
     });
 
@@ -269,11 +283,13 @@
   function renderEditor(state) {
     const pending = Boolean(state.operation);
     const error = state.error;
+    ui.saveReturn.hidden = state.preview;
     ui.saveReturn.disabled = pending || !state.ready;
     ui.back.disabled = pending;
     if (state.frame) state.frame.inert = pending;
     ui.editorStatus.textContent = pending ? "正在保存…"
       : !state.ready ? (error ? "打开失败" : "正在打开…")
+      : state.preview ? "只读浏览"
       : state.dirty ? "有未保存的修改" : "已保存";
     ui.editorFeedback.hidden = !error;
     setMessage(ui.editorError, error?.message);
@@ -282,16 +298,17 @@
     ui.downloadRecovery.hidden = !state.latestXml;
   }
 
-  async function openEditor(id, file) {
+  async function openEditor(id, {file, preview = false} = {}) {
     clearEditor();
     const state = {
-      id, fromLibrary: history.state?.fromLibrary === true,
+      id, preview, fromLibrary: history.state?.fromLibrary === true,
       file: null, frame: null, initialized: false, ready: false, dirty: false,
       latestXml: null, operation: null, error: null, timer: null
     };
     editor = state;
     showView(ui.editor);
-    ui.editorTitle.textContent = "打开图纸";
+    ui.editor.setAttribute("aria-label", preview ? "图纸浏览" : "图纸编辑器");
+    ui.editorTitle.textContent = preview ? "浏览图纸" : "打开图纸";
     ui.editorTitle.removeAttribute("title");
     ui.editorTitle.focus();
     renderEditor(state);
@@ -303,13 +320,13 @@
       ui.editorTitle.textContent = state.file.name;
       ui.editorTitle.title = state.file.name;
       const frame = document.createElement("iframe");
-      frame.title = "draw.io 图纸编辑器";
+      frame.title = preview ? "draw.io 图纸浏览" : "draw.io 图纸编辑器";
       frame.referrerPolicy = "same-origin";
-      frame.src = editorSrc;
+      frame.src = preview ? previewSrc : editorSrc;
       state.frame = frame;
       ui.editorCanvas.append(frame);
       state.timer = setTimeout(() => {
-        state.error = {message: "编辑器加载超时，请重试。"};
+        state.error = {message: "图纸加载超时，请重试。"};
         renderEditor(state);
       }, 30000);
     } catch (error) {
@@ -335,7 +352,7 @@
   }
 
   function returnToLibrary(state) {
-    const useHistory = state.fromLibrary && diagramId() === state.id;
+    const useHistory = state.fromLibrary && sameDiagram(currentDiagram(), state);
     clearEditor();
     if (useHistory) {
       history.back();
@@ -346,7 +363,7 @@
   }
 
   function requestSaveAndReturn(state) {
-    if (!state?.ready || state.operation) return;
+    if (!state?.ready || state.preview || state.operation) return;
 
     const requestId = ++exportRequest;
     state.operation = {requestId};
@@ -412,7 +429,10 @@
 
     if (message?.event === "init" && !state.initialized) {
       state.initialized = true;
-      sendToEditor(state, {action: "load", xml: state.file.xml, title: state.file.name, autosave: 1});
+      sendToEditor(state, {
+        action: "load", xml: state.file.xml, title: state.file.name,
+        autosave: state.preview ? 0 : 1, readOnly: state.preview || undefined
+      });
       return;
     }
 
@@ -425,7 +445,7 @@
       return;
     }
 
-    if (!state.ready) return;
+    if (!state.ready || state.preview) return;
     switch (message?.event) {
       case "autosave":
         // draw.io provides a snapshot on changes. Write only on an explicit save.
@@ -460,8 +480,8 @@
 
   window.addEventListener("popstate", () => {
     if (usesLegacyEditor()) return;
-    if (editor && diagramId() !== editor.id && !canLeaveEditor(editor)) {
-      history.pushState({fromLibrary: editor.fromLibrary}, "", diagramUrl(editor.id));
+    if (editor && !sameDiagram(currentDiagram(), editor) && !canLeaveEditor(editor)) {
+      history.pushState({fromLibrary: editor.fromLibrary}, "", diagramUrl(editor.id, editor.preview));
       return;
     }
     route();
@@ -517,7 +537,7 @@
   });
   ui.saveReturn.addEventListener("click", () => requestSaveAndReturn(editor));
   ui.retryEditor.addEventListener("click", () => {
-    if (editor) void openEditor(editor.id, editor.file);
+    if (editor) void openEditor(editor.id, {file: editor.file, preview: editor.preview});
   });
 
   ui.downloadRecovery.addEventListener("click", () => {
@@ -559,7 +579,7 @@
     try {
       const file = await api("/diagrams", "POST", {name, xml: blankXml});
       ui.createDialog.close();
-      navigateToDiagram(file.id, file);
+      navigateToDiagram(file.id, {file});
     } catch (error) {
       if (error.status === 401) {
         ui.createDialog.close();
@@ -598,7 +618,7 @@
     try {
       const xml = await imported.text();
       const file = await api("/diagrams", "POST", {name, xml});
-      navigateToDiagram(file.id, file);
+      navigateToDiagram(file.id, {file});
     } catch (error) {
       if (error.status === 401) {
         showLogin(errors.unauthorized);
