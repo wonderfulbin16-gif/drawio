@@ -90,6 +90,8 @@ h2 { font-size: 1.5rem; line-height: 2rem; font-weight: 600; }
 .button-primary:hover { background: var(--accent-dark); }
 .button-quiet { background: transparent; border-color: transparent; }
 .button-quiet:hover { border-color: var(--border); }
+.button-danger { color: var(--danger); }
+.button-danger:hover { background: #fff7f6; border-color: #ead0cd; }
 
 .file-panel, .standalone, dialog {
   background: var(--surface);
@@ -102,7 +104,7 @@ table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 th { background: #eff4f2; color: var(--muted); text-align: left; font-weight: 500; }
 th, td { padding: 12px 16px; font-size: .875rem; line-height: 1.25rem; }
 th:nth-child(2) { width: 12rem; }
-th:last-child { width: 9.5rem; }
+th:last-child { width: 13rem; }
 td { border-top: 1px solid var(--border); }
 td:first-child { font-weight: 500; overflow-wrap: anywhere; }
 td:nth-child(2) { color: var(--muted); }
@@ -130,6 +132,7 @@ form input {
 }
 
 .feedback { color: var(--danger); font-size: .875rem; line-height: 1.25rem; }
+.feedback-status { color: var(--accent); }
 form .feedback, #library-feedback { margin-bottom: 12px; }
 dialog { width: min(26rem, calc(100% - 32px)); padding: 24px; color: inherit; }
 dialog::backdrop { background: rgb(24 46 49 / 40%); }
@@ -182,7 +185,7 @@ dialog::backdrop { background: rgb(24 46 49 / 40%); }
   #content { padding-top: 24px; }
   th, td { padding-inline: 12px; }
   th:nth-child(2) { width: 7rem; }
-  th:last-child { width: 8.5rem; }
+  th:last-child { width: 12.5rem; }
   .editor-header {
     grid-template-columns: auto minmax(0, 1fr);
     gap: 4px 8px;
@@ -192,7 +195,7 @@ dialog::backdrop { background: rgb(24 46 49 / 40%); }
   .editor-actions { grid-column: span 2; justify-content: flex-end; }
 }
 
-@media (max-width: 26rem) {
+@media (max-width: 30rem) {
   th:last-child { width: 5rem; }
   .file-actions { flex-direction: column; }
 }
