@@ -25,7 +25,12 @@ SESSION_TTL = 8 * 60 * 60
 LOGIN_LIMIT = 12
 LOGIN_WINDOW = 60
 DATABASE_PROBE_INTERVAL = 5
-DIAGRAM_ROUTE = re.compile(r"/api/diagrams/([0-9a-f]{32})")
+DIAGRAM_ID_PATTERN = r"[0-9a-f]{32}"
+DIAGRAM_ROUTE = re.compile(rf"/api/diagrams/({DIAGRAM_ID_PATTERN})")
+INTEGRATION_ROUTE = re.compile(rf"/api/integrations/v1/diagrams/({DIAGRAM_ID_PATTERN})")
+INTEGRATION_CLIENT_PATTERN = r"[a-z][a-z0-9-]{0,63}"
+INTEGRATION_BEARER = re.compile(rf"(?i:Bearer) ({INTEGRATION_CLIENT_PATTERN})\.([A-Za-z0-9_-]{{43}})")
+DUMMY_INTEGRATION_HASH = bytes(32)
 TOKEN_FORMAT = re.compile(r"([0-9]{1,12})\.([0-9a-f]{48})\.([0-9a-f]{64})")
 
 SCHEMA = """
@@ -209,6 +214,44 @@ def clean_name(name):
     raise ApiError(400, "invalid_name")
 
 
+def unique_object(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError("Duplicate integration configuration key")
+        values[key] = value
+    return values
+
+
+def integration_clients(raw):
+    if not raw:
+        return {}
+    try:
+        config = json.loads(raw, object_pairs_hook=unique_object)
+        if not isinstance(config, dict):
+            raise ValueError("Expected an integration client object")
+        clients = {}
+        for client_id, grant in config.items():
+            if not re.fullmatch(INTEGRATION_CLIENT_PATTERN, client_id):
+                raise ValueError("Invalid integration client ID")
+            if not isinstance(grant, dict) or set(grant) != {"token_sha256", "diagram_ids"}:
+                raise ValueError("Invalid integration grant")
+            token_hash = grant["token_sha256"]
+            ids = grant["diagram_ids"]
+            if not isinstance(token_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", token_hash):
+                raise ValueError("Invalid integration token hash")
+            if not isinstance(ids, list) or any(
+                not isinstance(diagram_id, str) or not re.fullmatch(DIAGRAM_ID_PATTERN, diagram_id)
+                for diagram_id in ids
+            ):
+                raise ValueError("Invalid integration diagram IDs")
+            clients[client_id] = (bytes.fromhex(token_hash), frozenset(ids))
+        return clients
+    except (ValueError, RecursionError):
+        logging.warning("The diagram integration configuration is invalid")
+        return {}
+
+
 class Library:
     def __init__(self, environment):
         password = environment.get("DRAWIO_LIBRARY_PASSWORD")
@@ -220,6 +263,18 @@ class Library:
         self.failed_logins = deque()
         self.lock = threading.Lock()
         self.store = DiagramStore(environment)
+        self.integration_clients = integration_clients(environment.get("DRAWIO_INTEGRATION_CLIENTS"))
+
+    def integration_grants(self, authorization):
+        match = INTEGRATION_BEARER.fullmatch(authorization)
+        if match:
+            client_id, token = match.groups()
+            grant = self.integration_clients.get(client_id)
+            expected = grant[0] if grant else DUMMY_INTEGRATION_HASH
+            actual = hashlib.sha256(token.encode("ascii")).digest()
+            if hmac.compare_digest(actual, expected) and grant is not None:
+                return grant[1]
+        raise ApiError(401, "unauthorized", (("WWW-Authenticate", "Bearer"),))
 
     def status(self, token):
         configured = self.password_hash is not None and self.store.check_ready()
@@ -336,6 +391,25 @@ class LibraryHandler(BaseHTTPRequestHandler):
         session_cookie = cookies.get(self.server.library.cookie_name)
         return session_cookie.value if session_cookie else ""
 
+    def serve_integration(self, path, query):
+        match = INTEGRATION_ROUTE.fullmatch(path)
+        if not match:
+            raise ApiError(404, "not_found")
+        if self.command != "GET":
+            raise ApiError(405, "method_not_allowed", (("Allow", "GET"),))
+
+        library = self.server.library
+        auth_headers = self.headers.get_all("Authorization", [])
+        allowed_ids = library.integration_grants(auth_headers[0] if len(auth_headers) == 1 else "")
+        if query:
+            raise ApiError(400, "invalid_query")
+        diagram_id = match.group(1)
+        if diagram_id not in allowed_ids:
+            raise ApiError(404, "not_found")
+        if not library.store.check_ready():
+            raise StoreUnavailable
+        self.respond(200, library.store.get(diagram_id))
+
     def route(self):
         library = self.server.library
         path, _, query = self.path.partition("?")
@@ -348,6 +422,9 @@ class LibraryHandler(BaseHTTPRequestHandler):
             return
         if method == "GET" and path == "/api/session":
             self.respond(200, library.status(self.session_token()))
+            return
+        if path.startswith("/api/integrations/"):
+            self.serve_integration(path, query)
             return
         if method in ("POST", "PUT") and not self.valid_origin():
             raise ApiError(403, "invalid_origin")
