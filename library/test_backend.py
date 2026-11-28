@@ -11,13 +11,13 @@ from pathlib import Path
 from backend import create_server
 
 
-PASSWORD = "local test password - 项目"
+PASSWORD = "local test password - 椤圭洰"
 HOST = "drawio.local"
 ORIGIN = "https://" + HOST
 SMALL_DIAGRAM = "<mxGraphModel><root/></mxGraphModel>"
 MULTIPAGE_DIAGRAM = (
     '<mxfile><diagram name="Summary">' + SMALL_DIAGRAM + '</diagram>'
-    '<diagram name="第二页">' + SMALL_DIAGRAM + '</diagram></mxfile>'
+    '<diagram name="绗簩椤�">' + SMALL_DIAGRAM + '</diagram></mxfile>'
 )
 
 
@@ -114,9 +114,9 @@ class LibraryTests(unittest.TestCase):
         with running_server(self.env) as port:
             session = self.login(port).split(";", 1)[0]
             status, created, _ = request(port, "POST", "/api/diagrams",
-                                         {"name": " 项目流程 ", "xml": MULTIPAGE_DIAGRAM}, session)
+                                         {"name": " 椤圭洰娴佺▼ ", "xml": MULTIPAGE_DIAGRAM}, session)
             self.assertEqual(status, 201, created)
-            self.assertEqual(created["name"], "项目流程")
+            self.assertEqual(created["name"], "椤圭洰娴佺▼")
             self.assertEqual(created["version"], 1)
             self.assertEqual(created["xml"], MULTIPAGE_DIAGRAM)
             item_path = "/api/diagrams/" + created["id"]
@@ -293,7 +293,7 @@ class LibraryTests(unittest.TestCase):
             status, current, _ = request(port, "GET", path, cookie=cookie)
             self.assertEqual((status, current), (200, item))
 
-    def test_integration_token_cannot_delete_its_granted_diagram(self):
+    def test_read_only_integration_token_cannot_modify_its_granted_diagram(self):
         with running_server(self.env) as port:
             _, item = self.create_diagram(port)
         token = "Z" * 42 + "Q"
@@ -314,10 +314,69 @@ class LibraryTests(unittest.TestCase):
             )
             self.assertEqual((status, result), (405, {"error": "method_not_allowed"}))
             self.assertEqual(headers.get("Allow"), "GET")
+            status, result, headers = request(
+                port, "PUT", integration_path, {"xml": MULTIPAGE_DIAGRAM, "version": 1},
+                origin=None, extra_headers=auth,
+            )
+            self.assertEqual((status, result), (405, {"error": "method_not_allowed"}))
+            self.assertEqual(headers.get("Allow"), "GET")
             status, result, _ = request(port, "DELETE", library_path, extra_headers=condition)
             self.assertEqual((status, result), (401, {"error": "unauthorized"}))
             status, current, _ = request(port, "GET", integration_path, origin=None, extra_headers=auth)
             self.assertEqual((status, current), (200, item))
+
+    def test_integration_save_requires_a_write_grant_and_current_version(self):
+        with running_server(self.env) as port:
+            _, writable = self.create_diagram(port)
+            _, readable = self.create_diagram(port)
+            _, ungranted = self.create_diagram(port)
+        token = "W" * 43
+        config = {"portal": {
+            "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
+            "diagram_ids": [writable["id"], readable["id"]],
+            "write_diagram_ids": [writable["id"]],
+        }}
+        env = {**self.env, "DRAWIO_INTEGRATION_CLIENTS": json.dumps(config)}
+        auth = (("Authorization", "Bearer portal." + token),)
+        prefix = "/api/integrations/v1/diagrams/"
+        path = prefix + writable["id"]
+        with running_server(env) as port:
+            payload = {"xml": MULTIPAGE_DIAGRAM, "version": 1}
+            for target, expected in ((path, 401), (prefix + readable["id"], 405), (prefix + ungranted["id"], 404)):
+                with self.subTest(target=target, status=expected):
+                    credentials = () if expected == 401 else auth
+                    status, _, _ = request(port, "PUT", target, payload, origin=None, extra_headers=credentials)
+                    self.assertEqual(status, expected)
+
+            status, result, _ = request(
+                port, "PUT", path, {"xml": "<svg/>", "version": 1}, origin=None, extra_headers=auth,
+            )
+            self.assertEqual((status, result), (400, {"error": "invalid_xml"}))
+            status, result, _ = request(
+                port, "PUT", path, {"xml": MULTIPAGE_DIAGRAM, "version": True}, origin=None, extra_headers=auth,
+            )
+            self.assertEqual((status, result), (400, {"error": "invalid_version"}))
+            status, updated, _ = request(port, "PUT", path, payload, origin=None, extra_headers=auth)
+            self.assertEqual(status, 200)
+            self.assertEqual(updated["id"], writable["id"])
+            self.assertEqual(updated["version"], 2)
+            self.assertEqual(updated["xml"], MULTIPAGE_DIAGRAM)
+
+            status, result, _ = request(
+                port, "PUT", path, {"xml": SMALL_DIAGRAM, "version": 1}, origin=None, extra_headers=auth,
+            )
+            self.assertEqual((status, result), (409, {"error": "version_conflict"}))
+            status, _, _ = request(port, "DELETE", path, origin=None, extra_headers=auth)
+            self.assertEqual(status, 405)
+            status, _, _ = request(port, "POST", prefix.rstrip("/"), payload, origin=None, extra_headers=auth)
+            self.assertEqual(status, 404)
+            status, current, _ = request(port, "GET", path, origin=None, extra_headers=auth)
+            self.assertEqual((status, current), (200, updated))
+
+        config["portal"]["write_diagram_ids"] = [ungranted["id"]]
+        with running_server({**self.env, "DRAWIO_INTEGRATION_CLIENTS": json.dumps(config)}) as port:
+            status, _, _ = request(port, "PUT", prefix + ungranted["id"], payload, origin=None, extra_headers=auth)
+            self.assertEqual(status, 401)
 
 
 if __name__ == "__main__":
