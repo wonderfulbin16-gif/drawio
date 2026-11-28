@@ -11,13 +11,13 @@ from pathlib import Path
 from backend import create_server
 
 
-PASSWORD = "local test password - 椤圭洰"
+PASSWORD = "local test password - 项目"
 HOST = "drawio.local"
 ORIGIN = "https://" + HOST
 SMALL_DIAGRAM = "<mxGraphModel><root/></mxGraphModel>"
 MULTIPAGE_DIAGRAM = (
     '<mxfile><diagram name="Summary">' + SMALL_DIAGRAM + '</diagram>'
-    '<diagram name="绗簩椤�">' + SMALL_DIAGRAM + '</diagram></mxfile>'
+    '<diagram name="第二页">' + SMALL_DIAGRAM + '</diagram></mxfile>'
 )
 
 
@@ -114,9 +114,9 @@ class LibraryTests(unittest.TestCase):
         with running_server(self.env) as port:
             session = self.login(port).split(";", 1)[0]
             status, created, _ = request(port, "POST", "/api/diagrams",
-                                         {"name": " 椤圭洰娴佺▼ ", "xml": MULTIPAGE_DIAGRAM}, session)
+                                         {"name": " 项目流程 ", "xml": MULTIPAGE_DIAGRAM}, session)
             self.assertEqual(status, 201, created)
-            self.assertEqual(created["name"], "椤圭洰娴佺▼")
+            self.assertEqual(created["name"], "项目流程")
             self.assertEqual(created["version"], 1)
             self.assertEqual(created["xml"], MULTIPAGE_DIAGRAM)
             item_path = "/api/diagrams/" + created["id"]
