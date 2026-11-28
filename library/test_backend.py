@@ -378,6 +378,117 @@ class LibraryTests(unittest.TestCase):
             status, _, _ = request(port, "PUT", prefix + ungranted["id"], payload, origin=None, extra_headers=auth)
             self.assertEqual(status, 401)
 
+    def test_integration_list_only_returns_granted_diagram_metadata(self):
+        with running_server(self.env) as port:
+            _, editable = self.create_diagram(port)
+            _, readable = self.create_diagram(port)
+            _, hidden = self.create_diagram(port)
+        token = "T" * 43
+        grants = {"portal": {
+            "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
+            "diagram_ids": [editable["id"], readable["id"]],
+            "write_diagram_ids": [editable["id"]],
+        }}
+        library_path = "/api/integrations/v1/diagrams"
+        auth = (("Authorization", "Bearer portal." + token),)
+        with running_server({**self.env, "DRAWIO_INTEGRATION_CLIENTS": json.dumps(grants)}) as port:
+            status, result, headers = request(port, "GET", library_path, origin=None)
+            self.assertEqual((status, result), (401, {"error": "unauthorized"}))
+            self.assertEqual(headers.get("WWW-Authenticate"), "Bearer")
+
+            status, result, headers = request(port, "GET", library_path, origin=None, extra_headers=auth)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("Cache-Control"), "no-store")
+            self.assertFalse(result["canCreate"])
+            items = {item["id"]: item for item in result["items"]}
+            self.assertNotIn(hidden["id"], items)
+            self.assertEqual(set(items), {editable["id"], readable["id"]})
+            for item in (editable, readable):
+                expected = {key: value for key, value in item.items() if key != "xml"}
+                expected.update(canWrite=item == editable, canDelete=False)
+                self.assertEqual(items[item["id"]], expected)
+
+    def test_integration_library_editor_can_open_and_update_new_diagrams(self):
+        token = "E" * 43
+        grants = {"portal": {
+            "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
+            "diagram_ids": [],
+            "library_role": "editor",
+        }}
+        library_path = "/api/integrations/v1/diagrams"
+        auth = (("Authorization", "Bearer portal." + token),)
+        with running_server({**self.env, "DRAWIO_INTEGRATION_CLIENTS": json.dumps(grants)}) as port:
+            _, item = self.create_diagram(port)
+            path = library_path + "/" + item["id"]
+            status, result, _ = request(port, "GET", library_path, origin=None, extra_headers=auth)
+            self.assertEqual(status, 200)
+            self.assertFalse(result["canCreate"])
+            self.assertEqual([entry["id"] for entry in result["items"]], [item["id"]])
+            self.assertTrue(result["items"][0]["canWrite"])
+            self.assertFalse(result["items"][0]["canDelete"])
+
+            status, opened, _ = request(port, "GET", path, origin=None, extra_headers=auth)
+            self.assertEqual((status, opened), (200, item))
+            status, saved, _ = request(
+                port, "PUT", path, {"xml": MULTIPAGE_DIAGRAM, "version": item["version"]},
+                origin=None, extra_headers=auth,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(saved["version"], 2)
+            self.assertEqual(saved["xml"], MULTIPAGE_DIAGRAM)
+            for method, target, payload in (
+                ("POST", library_path, {"name": "Import", "xml": SMALL_DIAGRAM}),
+                ("DELETE", path, {"version": saved["version"]}),
+            ):
+                with self.subTest(method=method):
+                    status, result, _ = request(port, method, target, payload, origin=None, extra_headers=auth)
+                    self.assertEqual((status, result), (405, {"error": "method_not_allowed"}))
+
+    def test_integration_library_manager_can_add_diagrams_and_delete_the_current_version(self):
+        token = "M" * 43
+        grants = {"portal": {
+            "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
+            "diagram_ids": [],
+            "library_role": "manager",
+        }}
+        library_path = "/api/integrations/v1/diagrams"
+        auth = (("Authorization", "Bearer portal." + token),)
+        env = {**self.env, "DRAWIO_INTEGRATION_CLIENTS": json.dumps(grants)}
+        with running_server(env) as port:
+            payload = {"name": " Imported diagram ", "xml": MULTIPAGE_DIAGRAM}
+            status, result, _ = request(port, "POST", library_path, payload, origin=None)
+            self.assertEqual((status, result), (401, {"error": "unauthorized"}))
+            status, item, _ = request(port, "POST", library_path, payload, origin=None, extra_headers=auth)
+            self.assertEqual(status, 201)
+            self.assertEqual(item["name"], "Imported diagram")
+            self.assertEqual(item["xml"], MULTIPAGE_DIAGRAM)
+            path = library_path + "/" + item["id"]
+
+            status, listing, _ = request(port, "GET", library_path, origin=None, extra_headers=auth)
+            self.assertEqual(status, 200)
+            self.assertTrue(listing["canCreate"])
+            self.assertTrue(listing["items"][0]["canDelete"])
+            self.assertEqual(listing["items"][0]["id"], item["id"])
+
+            status, updated, _ = request(
+                port, "PUT", path, {"xml": SMALL_DIAGRAM, "version": item["version"]},
+                origin=None, extra_headers=auth,
+            )
+            self.assertEqual(status, 200)
+            status, error, _ = request(
+                port, "DELETE", path, {"version": item["version"]}, origin=None, extra_headers=auth,
+            )
+            self.assertEqual((status, error), (409, {"error": "version_conflict"}))
+            status, current, _ = request(port, "GET", path, origin=None, extra_headers=auth)
+            self.assertEqual((status, current), (200, updated))
+
+            status, outcome, _ = request(
+                port, "DELETE", path, {"version": updated["version"]}, origin=None, extra_headers=auth,
+            )
+            self.assertEqual((status, outcome), (200, {"deleted": True}))
+            status, listing, _ = request(port, "GET", library_path, origin=None, extra_headers=auth)
+            self.assertEqual((status, listing), (200, {"items": [], "canCreate": True}))
+
 
 if __name__ == "__main__":
     unittest.main()
