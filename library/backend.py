@@ -27,7 +27,8 @@ LOGIN_WINDOW = 60
 DATABASE_PROBE_INTERVAL = 5
 DIAGRAM_ID_PATTERN = r"[0-9a-f]{32}"
 DIAGRAM_ROUTE = re.compile(rf"/api/diagrams/({DIAGRAM_ID_PATTERN})")
-INTEGRATION_ROUTE = re.compile(rf"/api/integrations/v1/diagrams/({DIAGRAM_ID_PATTERN})")
+INTEGRATION_LIBRARY_PATH = "/api/integrations/v1/diagrams"
+INTEGRATION_ROUTE = re.compile(rf"{INTEGRATION_LIBRARY_PATH}/({DIAGRAM_ID_PATTERN})")
 INTEGRATION_CLIENT_PATTERN = r"[a-z][a-z0-9-]{0,63}"
 INTEGRATION_BEARER = re.compile(rf"(?i:Bearer) ({INTEGRATION_CLIENT_PATTERN})\.([A-Za-z0-9_-]{{43}})")
 DUMMY_INTEGRATION_HASH = bytes(32)
@@ -179,7 +180,7 @@ class DiagramStore:
             self.require_diagram(connection, diagram_id)
             raise ApiError(409, "version_conflict")
 
-    def delete(self, diagram_id, version):
+    def delete(self, diagram_id, version, *, conflict_status=412):
         with self.connect() as connection:
             deleted = self.query(
                 connection, "DELETE FROM drawio_library_diagrams WHERE id = ? AND version = ?",
@@ -187,7 +188,7 @@ class DiagramStore:
             )
             if deleted.rowcount != 1:
                 self.require_diagram(connection, diagram_id)
-                raise ApiError(412, "version_conflict")
+                raise ApiError(conflict_status, "version_conflict")
 
 
 def validate_xml(xml):
@@ -256,7 +257,8 @@ def integration_clients(raw):
         for client_id, grant in config.items():
             if not re.fullmatch(INTEGRATION_CLIENT_PATTERN, client_id):
                 raise ValueError("Invalid integration client ID")
-            if not isinstance(grant, dict) or grant.keys() - {"write_diagram_ids"} != {"token_sha256", "diagram_ids"}:
+            if (not isinstance(grant, dict) or
+                    grant.keys() - {"write_diagram_ids", "library_role"} != {"token_sha256", "diagram_ids"}):
                 raise ValueError("Invalid integration grant")
             token_hash = grant["token_sha256"]
             if not isinstance(token_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", token_hash):
@@ -265,7 +267,10 @@ def integration_clients(raw):
             write_ids = integration_diagram_ids(grant.get("write_diagram_ids", []))
             if not write_ids <= read_ids:
                 raise ValueError("Integration write access requires read access")
-            clients[client_id] = (bytes.fromhex(token_hash), read_ids, write_ids)
+            role = grant.get("library_role")
+            if "library_role" in grant and role not in ("editor", "manager"):
+                raise ValueError("Invalid integration library role")
+            clients[client_id] = (bytes.fromhex(token_hash), read_ids, write_ids, role)
         return clients
     except (ValueError, RecursionError):
         logging.warning("The diagram integration configuration is invalid")
@@ -432,27 +437,56 @@ class LibraryHandler(BaseHTTPRequestHandler):
         validate_xml(xml)
         self.respond(200, self.server.library.store.save(diagram_id, xml, version))
 
+    def create_diagram(self):
+        payload = self.read_json()
+        name = clean_name(payload.get("name"))
+        xml = payload.get("xml")
+        validate_xml(xml)
+        self.respond(201, self.server.library.store.create(name, xml))
+
     def serve_integration(self, path, query):
+        collection = path == INTEGRATION_LIBRARY_PATH
         match = INTEGRATION_ROUTE.fullmatch(path)
-        if not match:
+        if not collection and not match:
             raise ApiError(404, "not_found")
-        if self.command not in ("GET", "PUT"):
-            raise ApiError(405, "method_not_allowed", (("Allow", "GET"),))
 
         library = self.server.library
         auth_headers = self.headers.get_all("Authorization", [])
-        read_ids, write_ids = library.integration_grants(auth_headers[0] if len(auth_headers) == 1 else "")
+        read_ids, write_ids, role = library.integration_grants(auth_headers[0] if len(auth_headers) == 1 else "")
         if query:
             raise ApiError(400, "invalid_query")
-        diagram_id = match.group(1)
-        if diagram_id not in read_ids:
-            raise ApiError(404, "not_found")
-        if self.command == "PUT" and diagram_id not in write_ids:
-            raise ApiError(405, "method_not_allowed", (("Allow", "GET"),))
+
+        can_manage = role == "manager"
+        if collection:
+            if role is None and self.command == "POST":
+                raise ApiError(404, "not_found")
+            allowed = ("GET", "POST") if can_manage else ("GET",)
+        else:
+            diagram_id = match.group(1)
+            if role is None and diagram_id not in read_ids:
+                raise ApiError(404, "not_found")
+            allowed = ("GET", "PUT") if role is not None or diagram_id in write_ids else ("GET",)
+            if can_manage:
+                allowed += ("DELETE",)
+        if self.command not in allowed:
+            raise ApiError(405, "method_not_allowed", (("Allow", ", ".join(allowed)),))
         if not library.store.check_ready():
             raise StoreUnavailable
-        if self.command == "PUT":
+
+        if self.command == "POST":
+            self.create_diagram()
+        elif collection:
+            items = [dict(item, canWrite=role is not None or item["id"] in write_ids, canDelete=can_manage)
+                     for item in library.store.list() if role is not None or item["id"] in read_ids]
+            self.respond(200, {"items": items, "canCreate": can_manage})
+        elif self.command == "PUT":
             self.save_diagram(diagram_id)
+        elif self.command == "DELETE":
+            version = self.read_json(limit=1024).get("version")
+            if type(version) is not int or not 0 < version <= MAX_VERSION:
+                raise ApiError(400, "invalid_version")
+            library.store.delete(diagram_id, version, conflict_status=409)
+            self.respond(200, {"deleted": True})
         else:
             self.respond(200, library.store.get(diagram_id))
 
@@ -500,11 +534,7 @@ class LibraryHandler(BaseHTTPRequestHandler):
                 self.respond(200, library.store.list())
                 return
             if method == "POST":
-                payload = self.read_json()
-                name = clean_name(payload.get("name"))
-                xml = payload.get("xml")
-                validate_xml(xml)
-                self.respond(201, library.store.create(name, xml))
+                self.create_diagram()
                 return
         match = DIAGRAM_ROUTE.fullmatch(path)
         if match:
