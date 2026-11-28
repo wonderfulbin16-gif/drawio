@@ -92,11 +92,11 @@
     hourCycle: "h23"
   });
 
-  async function api(path, method = "GET", body) {
-    const options = {method, credentials: "same-origin", cache: "no-store"};
+  async function api(path, method = "GET", body, headers = {}) {
+    const options = {method, credentials: "same-origin", cache: "no-store", headers};
     if (typeof AbortSignal.timeout === "function") options.signal = AbortSignal.timeout(45000);
     if (body !== undefined) {
-      options.headers = {"Content-Type": "application/json"};
+      options.headers = {...headers, "Content-Type": "application/json"};
       options.body = JSON.stringify(body);
     }
 
@@ -122,6 +122,11 @@
   function setMessage(node, message = "") {
     node.textContent = message;
     node.hidden = !message;
+  }
+
+  function setLibraryFeedback(message = "", isStatus = false) {
+    ui.libraryFeedback.classList.toggle("feedback-status", isStatus);
+    setMessage(ui.libraryFeedback, message);
   }
 
   function showView(view) {
@@ -214,6 +219,42 @@
     ui.newButton.disabled = busy;
     ui.importButton.disabled = busy;
     ui.logout.disabled = busy;
+    ui.retryLibrary.disabled = busy;
+    ui.rows.inert = busy;
+  }
+
+  async function refreshAfterDelete(message, isStatus = false) {
+    if (ui.library.hidden) return;
+    await loadLibrary();
+    if (!ui.library.hidden) setLibraryFeedback(message, isStatus);
+  }
+
+  async function deleteDiagram(file) {
+    if (libraryBusy || !window.confirm(`永久删除“${file.name}”？删除后无法恢复。`)) return;
+
+    setLibraryBusy(true);
+    ui.libraryHeading.focus();
+    setLibraryFeedback("正在删除图纸…", true);
+    try {
+      const result = await api("/diagrams/" + encodeURIComponent(file.id), "DELETE", undefined, {
+        "If-Match": `"${file.version}"`
+      });
+      if (result.deleted !== true) throw new Error("Unexpected delete response");
+      await refreshAfterDelete(`已删除“${file.name}”。`, true);
+    } catch (error) {
+      if (ui.library.hidden) return;
+      if (error.status === 401) {
+        showLogin(errors.unauthorized);
+      } else if (error.status === 404) {
+        await refreshAfterDelete("这张图纸已不存在。", true);
+      } else if (error.status === 412) {
+        await refreshAfterDelete("这张图纸已被更新，请核对最新版本后再删除。");
+      } else {
+        setLibraryFeedback(messageFor(error, "无法删除图纸，请重试。"));
+      }
+    } finally {
+      setLibraryBusy(false);
+    }
   }
 
   function renderRows(files) {
@@ -223,6 +264,7 @@
       const updated = row.insertCell();
       const controls = row.insertCell();
       const actions = document.createElement("div");
+      const remove = document.createElement("button");
       const date = new Date(file.updatedAt);
 
       name.textContent = file.name;
@@ -235,8 +277,13 @@
         updated.append(time);
       }
 
+      remove.type = "button";
+      remove.className = "button button-quiet button-danger";
+      remove.textContent = "删除";
+      remove.setAttribute("aria-label", "删除 " + file.name);
+      remove.addEventListener("click", () => deleteDiagram(file));
       actions.className = "file-actions";
-      actions.append(diagramLink(file, true), diagramLink(file, false));
+      actions.append(remove, diagramLink(file, true), diagramLink(file, false));
       controls.append(actions);
       return row;
     });
@@ -248,7 +295,7 @@
     const request = ++libraryRequest;
     showView(ui.library);
     if (focus) ui.libraryHeading.focus();
-    setMessage(ui.libraryFeedback);
+    setLibraryFeedback();
     setMessage(ui.placeholder, "正在读取图纸…");
     ui.table.hidden = true;
     ui.retryLibrary.hidden = true;
@@ -524,7 +571,7 @@
       ui.rows.replaceChildren();
       showLogin();
     } catch (error) {
-      setMessage(ui.libraryFeedback, messageFor(error, "退出登录失败，请重试。"));
+      setLibraryFeedback(messageFor(error, "退出登录失败，请重试。"));
     } finally {
       setLibraryBusy(false);
     }
@@ -601,11 +648,11 @@
     ui.importFile.value = "";
     if (!imported || libraryBusy) return;
     if (!/\.drawio$/i.test(imported.name)) {
-      setMessage(ui.libraryFeedback, "请选择 .drawio 文件。");
+      setLibraryFeedback("请选择 .drawio 文件。");
       return;
     }
     if (imported.size > maxXmlBytes) {
-      setMessage(ui.libraryFeedback, errors.payload_too_large);
+      setLibraryFeedback(errors.payload_too_large);
       return;
     }
 
@@ -613,7 +660,7 @@
     const name = Array.from(basename || "导入的图纸").slice(0, maxNameLength).join("");
     setLibraryBusy(true);
     ui.importButton.textContent = "正在导入…";
-    setMessage(ui.libraryFeedback);
+    setLibraryFeedback();
 
     try {
       const xml = await imported.text();
@@ -623,7 +670,7 @@
       if (error.status === 401) {
         showLogin(errors.unauthorized);
       } else {
-        setMessage(ui.libraryFeedback, messageFor(error, "导入失败，请重试。"));
+        setLibraryFeedback(messageFor(error, "导入失败，请重试。"));
       }
     } finally {
       ui.importButton.textContent = "导入 .drawio";

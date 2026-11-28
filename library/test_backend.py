@@ -1,3 +1,4 @@
+import hashlib
 import http.client
 import json
 import tempfile
@@ -32,7 +33,7 @@ def running_server(environment):
             worker.join()
 
 
-def request(port, method, path, payload=None, cookie=None, origin=ORIGIN):
+def request(port, method, path, payload=None, cookie=None, origin=ORIGIN, extra_headers=()):
     body = None if payload is None else json.dumps(payload).encode()
     headers = {"Host": HOST}
     if origin is not None:
@@ -41,12 +42,18 @@ def request(port, method, path, payload=None, cookie=None, origin=ORIGIN):
         headers["Cookie"] = cookie
     if body is not None:
         headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(body))
 
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        conn.request(method, path, body, headers)
+        conn.putrequest(method, path, skip_host=True)
+        for name, value in (*headers.items(), *extra_headers):
+            conn.putheader(name, value)
+        conn.endheaders(body)
         response = conn.getresponse()
-        return response.status, json.loads(response.read()), response.headers
+        raw = response.read()
+        data = json.loads(raw) if response.headers.get_content_type() == "application/json" else raw
+        return response.status, data, response.headers
     finally:
         conn.close()
 
@@ -66,6 +73,14 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(status, 200, data)
         self.assertEqual(data, {"authenticated": True, "configured": True})
         return headers["Set-Cookie"]
+
+    def create_diagram(self, port):
+        cookie = self.login(port).split(";", 1)[0]
+        status, item, _ = request(
+            port, "POST", "/api/diagrams", {"name": "Diagram", "xml": SMALL_DIAGRAM}, cookie
+        )
+        self.assertEqual(status, 201)
+        return cookie, item
 
     def test_no_private_data_before_login_and_cookie_authentication(self):
         with running_server(self.env) as port:
@@ -213,6 +228,96 @@ class LibraryTests(unittest.TestCase):
             set_cookie = self.login(port, origin)
             self.assertNotIn("Secure", set_cookie)
             self.assertIn("HttpOnly", set_cookie)
+
+    def test_delete_removes_the_diagram_from_the_list_and_detail(self):
+        with running_server(self.env) as port:
+            cookie, item = self.create_diagram(port)
+            path = "/api/diagrams/" + item["id"]
+            status, _, headers = request(port, "GET", path, cookie=cookie)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("ETag"), '"1"')
+            condition = (("If-Match", '"1"'),)
+            status, result, _ = request(port, "DELETE", path, cookie=cookie, extra_headers=condition)
+            self.assertEqual((status, result), (200, {"deleted": True}))
+            status, items, _ = request(port, "GET", "/api/diagrams", cookie=cookie)
+            self.assertEqual((status, items), (200, []))
+            for method in ("GET", "DELETE"):
+                status, result, _ = request(port, method, path, cookie=cookie, extra_headers=condition)
+                self.assertEqual((status, result), (404, {"error": "not_found"}))
+
+    def test_delete_with_a_stale_version_preserves_newer_changes(self):
+        with running_server(self.env) as port:
+            cookie, item = self.create_diagram(port)
+            path = "/api/diagrams/" + item["id"]
+            status, updated, _ = request(
+                port, "PUT", path, {"xml": MULTIPAGE_DIAGRAM, "version": 1}, cookie
+            )
+            self.assertEqual(status, 200)
+            status, result, _ = request(
+                port, "DELETE", path, cookie=cookie, extra_headers=(("If-Match", '"1"'),)
+            )
+            self.assertEqual((status, result), (412, {"error": "version_conflict"}))
+            status, current, _ = request(port, "GET", path, cookie=cookie)
+            self.assertEqual((status, current), (200, updated))
+
+    def test_delete_requires_one_strong_positive_version(self):
+        with running_server(self.env) as port:
+            cookie, item = self.create_diagram(port)
+            path = "/api/diagrams/" + item["id"]
+            status, result, _ = request(port, "DELETE", path, cookie=cookie)
+            self.assertEqual((status, result), (428, {"error": "version_required"}))
+            invalid = [
+                (("If-Match", value),)
+                for value in ('*', 'W/"1"', '1', '"0"', '"01"', '"-1"', '"1", "1"', '"9007199254740992"')
+            ]
+            invalid.append((("If-Match", '"1"'), ("If-Match", '"1"')))
+            for headers in invalid:
+                with self.subTest(headers=headers):
+                    status, result, _ = request(port, "DELETE", path, cookie=cookie, extra_headers=headers)
+                    self.assertEqual((status, result), (400, {"error": "invalid_version"}))
+            status, current, _ = request(port, "GET", path, cookie=cookie)
+            self.assertEqual((status, current), (200, item))
+
+    def test_delete_requires_login_and_same_origin(self):
+        with running_server(self.env) as port:
+            cookie, item = self.create_diagram(port)
+            path = "/api/diagrams/" + item["id"]
+            condition = (("If-Match", '"1"'),)
+            status, result, _ = request(port, "DELETE", path, extra_headers=condition)
+            self.assertEqual((status, result), (401, {"error": "unauthorized"}))
+            for origin in (None, "https://other.local"):
+                status, result, _ = request(
+                    port, "DELETE", path, cookie=cookie, origin=origin, extra_headers=condition
+                )
+                self.assertEqual((status, result), (403, {"error": "invalid_origin"}))
+            status, current, _ = request(port, "GET", path, cookie=cookie)
+            self.assertEqual((status, current), (200, item))
+
+    def test_integration_token_cannot_delete_its_granted_diagram(self):
+        with running_server(self.env) as port:
+            _, item = self.create_diagram(port)
+        token = "Z" * 42 + "Q"
+        config = {
+            "portal": {
+                "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
+                "diagram_ids": [item["id"]],
+            }
+        }
+        env = {**self.env, "DRAWIO_INTEGRATION_CLIENTS": json.dumps(config)}
+        auth = (("Authorization", "Bearer portal." + token),)
+        condition = (*auth, ("If-Match", '"1"'))
+        integration_path = "/api/integrations/v1/diagrams/" + item["id"]
+        library_path = "/api/diagrams/" + item["id"]
+        with running_server(env) as port:
+            status, result, headers = request(
+                port, "DELETE", integration_path, origin=None, extra_headers=condition
+            )
+            self.assertEqual((status, result), (405, {"error": "method_not_allowed"}))
+            self.assertEqual(headers.get("Allow"), "GET")
+            status, result, _ = request(port, "DELETE", library_path, extra_headers=condition)
+            self.assertEqual((status, result), (401, {"error": "unauthorized"}))
+            status, current, _ = request(port, "GET", integration_path, origin=None, extra_headers=auth)
+            self.assertEqual((status, current), (200, item))
 
 
 if __name__ == "__main__":
